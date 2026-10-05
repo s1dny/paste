@@ -9,7 +9,7 @@ FROM debian:bookworm-slim
 
 WORKDIR /app
 
-LABEL org.opencontainers.image.source="https://github.com/s1dny/paste"
+LABEL org.opencontainers.image.source="https://git.aza.network/aza/paste"
 
 # install necessary runtime dependencies
 RUN apt-get update && \

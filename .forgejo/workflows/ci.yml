@@ -1,0 +1,30 @@
+name: CI
+
+# Runs on azalab-0, which also runs the image: the deployment follows
+# `latest`.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: host
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and publish
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          DOCKER_CONFIG="$(mktemp -d)"
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          echo "$REGISTRY_TOKEN" | docker login git.aza.network --username aiden --password-stdin
+          image=git.aza.network/aza/paste
+          docker build --tag "$image:latest" --tag "$image:sha-${GITHUB_SHA::7}" .
+          docker push --all-tags "$image"
