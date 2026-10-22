@@ -1,9 +1,10 @@
 name: CI
 
-# Runs on azalab-0, which also runs the image: the deployment follows
-# `latest`.
+# The image is built on azalab-0, which also runs it, and only from a main
+# commit whose checks passed. The deployment follows `latest`.
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
@@ -13,7 +14,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rustup installs the toolchain rust-toolchain.toml names.
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
   image:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: host
     steps:
       - uses: actions/checkout@v4
@@ -26,5 +49,8 @@ jobs:
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           echo "$REGISTRY_TOKEN" | docker login git.aza.network --username aiden --password-stdin
           image=git.aza.network/aza/paste
-          docker build --tag "$image:latest" --tag "$image:sha-${GITHUB_SHA::7}" .
+          docker build \
+            --tag "$image:latest" \
+            --tag "$image:sha-${GITHUB_SHA::7}" \
+            --tag "$image:main-${GITHUB_SHA::12}-${GITHUB_RUN_NUMBER}" .
           docker push --all-tags "$image"

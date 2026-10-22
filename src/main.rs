@@ -1,9 +1,9 @@
 use axum::{
+    Form, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
-    Form, Router,
 };
 use chrono::{DateTime, Duration, Utc};
 use rand::prelude::IndexedRandom;
@@ -82,8 +82,9 @@ async fn main() {
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(app_state);
 
-    let listener = TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    println!("Listening on http://localhost:3000");
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
+    println!("Listening on http://localhost:{port}");
     axum::serve(listener, app).await.unwrap();
 }
 

@@ -42,14 +42,21 @@
    docker compose up -d
    ```
 
-## GitHub Actions image publishing
+## Tests
 
-This repo includes a GitHub Actions workflow at [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml) that builds the Docker image and publishes it to GitHub Container Registry as `ghcr.io/s1dny/paste`.
-
-### Using the image in k3s
-
-The homelab deployment can point at:
-
-```text
-ghcr.io/s1dny/paste:latest
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
+
+`tests/e2e.rs` starts the server on a free port (`PORT`, default 3000) and
+creates and reads pastes over HTTP.
+
+## CI and deployment
+
+[.forgejo/workflows/ci.yml](.forgejo/workflows/ci.yml) runs the checks above,
+then on `main` builds the image on azalab-0 and pushes
+`git.aza.network/aza/paste:latest` (plus `sha-<7>` and
+`main-<12>-<run>` tags). The homelab Deployment runs `:latest` with
+`imagePullPolicy: Always`, so a new image is live once the pod restarts.
