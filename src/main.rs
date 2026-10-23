@@ -1,7 +1,7 @@
 use axum::{
     Form, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
 };
@@ -10,7 +10,9 @@ use rand::prelude::IndexedRandom;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, RwLock},
+    net::SocketAddr,
+    sync::{Arc, LazyLock, Mutex, RwLock},
+    time::Instant,
 };
 use tokio::net::TcpListener;
 use tower_http::services::ServeDir;
@@ -21,8 +23,58 @@ const MAX_PASTE_BYTES: usize = 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = MAX_PASTE_BYTES * 4;
 
 struct AppState {
-    pastes: RwLock<HashMap<String, Paste>>,
+    store: RwLock<Store>,
+    limits: Limits,
+    /// Pastes created per client IP in the current rate-limit window.
+    creations: Mutex<HashMap<String, Window>>,
 }
+
+#[derive(Default)]
+struct Store {
+    pastes: HashMap<String, Paste>,
+    /// Sum of the content lengths in `pastes`.
+    bytes: usize,
+}
+
+impl Store {
+    fn remove(&mut self, id: &str) {
+        if let Some(paste) = self.pastes.remove(id) {
+            self.bytes -= paste.content.len();
+        }
+    }
+}
+
+struct Limits {
+    /// All pastes held together, in bytes. Pastes live in memory, so this
+    /// keeps them well inside the pod's memory limit.
+    max_stored_bytes: usize,
+    /// Pastes one client IP may create per `rate_window`.
+    pastes_per_window: u32,
+    rate_window: std::time::Duration,
+}
+
+impl Limits {
+    fn from_env() -> Self {
+        fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        }
+        Self {
+            max_stored_bytes: var("MAX_STORED_BYTES", 128 * 1024 * 1024),
+            pastes_per_window: var("PASTES_PER_WINDOW", 30),
+            rate_window: std::time::Duration::from_secs(var("RATE_WINDOW_SECS", 600)),
+        }
+    }
+}
+
+struct Window {
+    started: Instant,
+    count: u32,
+}
+
+type ApiError = (StatusCode, &'static str);
 
 #[derive(Clone)]
 struct Paste {
@@ -59,7 +111,9 @@ struct ApiCreateParams {
 #[tokio::main]
 async fn main() {
     let app_state = Arc::new(AppState {
-        pastes: RwLock::new(HashMap::new()),
+        store: RwLock::new(Store::default()),
+        limits: Limits::from_env(),
+        creations: Mutex::new(HashMap::new()),
     });
 
     let cleanup_state = app_state.clone();
@@ -85,7 +139,12 @@ async fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
     let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
     println!("Listening on http://localhost:{port}");
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }
 
 async fn home_handler() -> Html<String> {
@@ -100,44 +159,96 @@ fn render_home(error_message: Option<&str>) -> Html<String> {
     Html(include_str!("../static/index.html").replace("{{ERROR_MESSAGE}}", &error_html))
 }
 
-fn insert_paste(state: &AppState, content: String, burn_after_read: bool) -> String {
-    let now = Utc::now();
-    let paste = Paste {
-        content,
-        created_at: now,
-        expires_at: now + Duration::hours(24),
-        burn_after_read,
-    };
+/// The client's IP: Caddy puts it in CF-Connecting-IP; without that header,
+/// the address that connected.
+fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+    headers
+        .get("cf-connecting-ip")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| peer.ip().to_string())
+}
 
-    let mut pastes = state.pastes.write().unwrap();
-    let id = generate_unique_id(&pastes);
-    pastes.insert(id.clone(), paste);
-    id
+fn check_rate_limit(state: &AppState, ip: String) -> Result<(), ApiError> {
+    let now = Instant::now();
+    let window = state.limits.rate_window;
+    let mut creations = state.creations.lock().unwrap();
+    // Forget the clients whose window is over, so the map stays small.
+    creations.retain(|_, client| now.duration_since(client.started) < window);
+    let client = creations.entry(ip).or_insert(Window {
+        started: now,
+        count: 0,
+    });
+    if client.count >= state.limits.pastes_per_window {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pastes, try again later",
+        ));
+    }
+    client.count += 1;
+    Ok(())
+}
+
+fn create_paste(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    content: String,
+    burn_after_read: bool,
+) -> Result<String, ApiError> {
+    validate_paste_content(&content)?;
+    check_rate_limit(state, client_ip(headers, peer))?;
+
+    let now = Utc::now();
+    let mut store = state.store.write().unwrap();
+    if store.bytes + content.len() > state.limits.max_stored_bytes {
+        return Err((
+            StatusCode::INSUFFICIENT_STORAGE,
+            "paste storage is full, try again later",
+        ));
+    }
+    let id = generate_unique_id(&store.pastes);
+    store.bytes += content.len();
+    store.pastes.insert(
+        id.clone(),
+        Paste {
+            content,
+            created_at: now,
+            expires_at: now + Duration::hours(24),
+            burn_after_read,
+        },
+    );
+    Ok(id)
 }
 
 async fn create_paste_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Form(form): Form<PasteForm>,
 ) -> Response {
-    match validate_paste_content(&form.content) {
-        Ok(()) => {
-            let id = insert_paste(&state, form.content, form.burn_after_read.is_some());
-            Redirect::to(&format!("/{}", id)).into_response()
-        }
+    let burn_after_read = form.burn_after_read.is_some();
+    match create_paste(&state, &headers, peer, form.content, burn_after_read) {
+        Ok(id) => Redirect::to(&format!("/{}", id)).into_response(),
         Err((status, message)) => (status, render_home(Some(message))).into_response(),
     }
 }
 
 async fn api_create_paste_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(params): Query<ApiCreateParams>,
     body: String,
 ) -> impl IntoResponse {
-    if let Err((status, message)) = validate_paste_content(&body) {
-        return (status, Json(serde_json::json!({ "error": message }))).into_response();
-    }
-
-    let id = insert_paste(&state, body, params.burn_after_read.is_some());
+    let burn_after_read = params.burn_after_read.is_some();
+    let id = match create_paste(&state, &headers, peer, body, burn_after_read) {
+        Ok(id) => id,
+        Err((status, message)) => {
+            return (status, Json(serde_json::json!({ "error": message }))).into_response();
+        }
+    };
     (
         StatusCode::CREATED,
         Json(ApiResponse {
@@ -240,11 +351,11 @@ async fn open_paste_handler(
 
 fn get_paste(state: &AppState, id: &str) -> Option<Paste> {
     let now = Utc::now();
-    let mut pastes = state.pastes.write().unwrap();
-    let paste = pastes.get(id)?.clone();
+    let mut store = state.store.write().unwrap();
+    let paste = store.pastes.get(id)?.clone();
 
     if paste.expires_at <= now {
-        pastes.remove(id);
+        store.remove(id);
         return None;
     }
 
@@ -253,22 +364,22 @@ fn get_paste(state: &AppState, id: &str) -> Option<Paste> {
 
 fn take_paste_for_read(state: &AppState, id: &str) -> Option<Paste> {
     let now = Utc::now();
-    let mut pastes = state.pastes.write().unwrap();
-    let paste = pastes.get(id)?.clone();
+    let mut store = state.store.write().unwrap();
+    let paste = store.pastes.get(id)?.clone();
 
     if paste.expires_at <= now {
-        pastes.remove(id);
+        store.remove(id);
         return None;
     }
 
     if paste.burn_after_read {
-        pastes.remove(id);
+        store.remove(id);
     }
 
     Some(paste)
 }
 
-fn validate_paste_content(content: &str) -> Result<(), (StatusCode, &'static str)> {
+fn validate_paste_content(content: &str) -> Result<(), ApiError> {
     if content.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "content must not be empty"));
     }
@@ -297,11 +408,9 @@ fn generate_unique_id(pastes: &HashMap<String, Paste>) -> String {
 
 fn cleanup_expired_pastes(state: &AppState) {
     let now = Utc::now();
-    state
-        .pastes
-        .write()
-        .unwrap()
-        .retain(|_, paste| paste.expires_at > now);
+    let mut store = state.store.write().unwrap();
+    store.pastes.retain(|_, paste| paste.expires_at > now);
+    store.bytes = store.pastes.values().map(|paste| paste.content.len()).sum();
 }
 
 fn html_escape(s: &str) -> String {

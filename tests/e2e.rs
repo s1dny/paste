@@ -18,6 +18,10 @@ impl Drop for Server {
 }
 
 fn start() -> Server {
+    start_with(&[])
+}
+
+fn start_with(env: &[(&str, &str)]) -> Server {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -26,6 +30,7 @@ fn start() -> Server {
     let child = Command::new(env!("CARGO_BIN_EXE_paste"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("PORT", port.to_string())
+        .envs(env.iter().copied())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -38,10 +43,24 @@ fn start() -> Server {
 
 /// Returns the status code and body.
 fn request(server: &Server, method: &str, path: &str, body: &str) -> (u16, String) {
+    request_from(server, None, method, path, body)
+}
+
+/// A request as Caddy forwards it for the client at `ip`.
+fn request_from(
+    server: &Server,
+    ip: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let ip_header = ip
+        .map(|ip| format!("CF-Connecting-IP: {ip}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{ip_header}\
          Content-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
@@ -111,4 +130,46 @@ fn rejects_empty_and_oversized_pastes() {
     assert_eq!(request(&server, "POST", "/api/paste", "  \n").0, 400);
     let big = "a".repeat(1024 * 1024 + 1);
     assert_eq!(request(&server, "POST", "/api/paste", &big).0, 413);
+}
+
+#[test]
+fn limits_pastes_per_client_ip() {
+    let server = start_with(&[("PASTES_PER_WINDOW", "2")]);
+    let create = |ip| request_from(&server, Some(ip), "POST", "/api/paste", "hi").0;
+
+    assert_eq!(create("203.0.113.1"), 201);
+    assert_eq!(create("203.0.113.1"), 201);
+    let (status, body) = request_from(&server, Some("203.0.113.1"), "POST", "/api/paste", "hi");
+    assert_eq!(status, 429, "{body}");
+    assert!(body.contains("too many pastes"));
+
+    // Another client is not held back by the first.
+    assert_eq!(create("203.0.113.2"), 201);
+    // Reading is not limited.
+    assert_eq!(
+        request_from(&server, Some("203.0.113.1"), "GET", "/", "").0,
+        200
+    );
+}
+
+#[test]
+fn refuses_pastes_once_storage_is_full() {
+    let server = start_with(&[("MAX_STORED_BYTES", "10")]);
+
+    let kept = create(&server, "/api/paste", "123456");
+    let (status, body) = request(&server, "POST", "/api/paste", "12345");
+    assert_eq!(status, 507, "{body}");
+    assert!(body.contains("storage is full"));
+
+    // What is already stored stays readable.
+    let (status, raw) = request(&server, "GET", &format!("/{kept}/raw"), "");
+    assert_eq!((status, raw.as_str()), (200, "123456"));
+
+    // Burning a paste frees its space.
+    let burned = create(&server, "/api/paste?burn_after_read=on", "1234");
+    assert_eq!(
+        request(&server, "GET", &format!("/{burned}/raw"), "").0,
+        200
+    );
+    create(&server, "/api/paste", "abcd");
 }

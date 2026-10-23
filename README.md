@@ -12,6 +12,8 @@
 - Mnemonic url generated from BIP39 wordlist (e.g., "apple.orange")
 - Temporary by default with a 24 hour expiration
 - 1MB paste size limit
+- At most 128MB of pastes held at once (`MAX_STORED_BYTES`); past that new pastes get 507 until space frees up
+- 30 pastes per client IP per 10 minutes (`PASTES_PER_WINDOW`, `RATE_WINDOW_SECS`), by the `CF-Connecting-IP` header the front door sets; past that 429
 
 ## Prerequisites
 
