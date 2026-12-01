@@ -44,11 +44,23 @@
         doCheck = false;
         cargoExtraArgs = "--locked";
       };
+      cargoArtifacts = craneLib.buildDepsOnly args;
+      # The checks also read the tests.
+      checkArgs = args // {
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            (lib.fileset.fromSource args.src)
+            ./tests
+          ];
+        };
+        inherit cargoArtifacts;
+      };
       # The binary, and the static files it serves from its working directory.
       paste = craneLib.buildPackage (
         args
         // {
-          cargoArtifacts = craneLib.buildDepsOnly args;
+          inherit cargoArtifacts;
           postInstall = ''
             mkdir -p $out/share/paste
             cp -R static $out/share/paste/static
@@ -61,6 +73,17 @@
       packages.${system} = {
         inherit paste;
         default = paste;
+      };
+
+      # What nixbot builds on every push (ci.aza.network): what production runs, which the homelab
+      # pins once it has built, and the format, lints and tests.
+      checks.${system} = {
+        inherit paste;
+        fmt = craneLib.cargoFmt { inherit (checkArgs) src pname version; };
+        clippy = craneLib.cargoClippy (
+          checkArgs // { cargoClippyExtraArgs = "--all-targets -- -D warnings"; }
+        );
+        tests = craneLib.cargoTest checkArgs;
       };
 
       nixosModules.default =
